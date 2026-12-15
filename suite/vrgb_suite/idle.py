@@ -15,7 +15,8 @@ from PyQt6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage, QDBusArg
 #
 # Every backend emits `idle` once the user has been inactive for the timeout and
 # `active` on the next input after that. Order of preference:
-#   1. GNOME        — Mutter IdleMonitor D-Bus watches (event-driven)
+#   1. GNOME        — Mutter IdleMonitor D-Bus watches (event-driven); reads the
+#                     idle time while an idle inhibitor (video) pauses them
 #   2. Wayland      — ext-idle-notify-v1 (KWin/Plasma, sway, Hyprland, labwc,
 #                     wayfire, niri, COSMIC…), event-driven, own tiny client
 #   3. X11          — MIT-SCREEN-SAVER via libXss; sleeps until the timeout could
@@ -35,11 +36,29 @@ class IdleBackend(QObject):
 
 
 class MutterIdle(IdleBackend):
+    """GNOME: Mutter IdleMonitor watches.
+
+    Mutter pauses its idle watches while an app holds a gnome-session idle
+    inhibitor, which video players and browsers do during playback, so the
+    backlight would stay on through a whole film. A keyboard backlight should
+    follow input only (as the Wayland backend's input idle notification does), so
+    while such an inhibitor is held this reads GetIdletime instead, which keeps
+    counting from the last input. It sleeps until the timeout could have elapsed:
+    about one wake-up per timeout while typing, none while dimmed (the user-active
+    watch is not paused).
+    """
+
     name = "GNOME (Mutter IdleMonitor)"
 
     SERVICE = "org.gnome.Mutter.IdleMonitor"
     PATH = "/org/gnome/Mutter/IdleMonitor/Core"
     IFACE = "org.gnome.Mutter.IdleMonitor"
+
+    SM_SERVICE = "org.gnome.SessionManager"
+    SM_PATH = "/org/gnome/SessionManager"
+    SM_IFACE = "org.gnome.SessionManager"
+    PROPS_IFACE = "org.freedesktop.DBus.Properties"
+    INHIBIT_IDLE = 8                     # GsmInhibitorFlag "idle"
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -50,6 +69,15 @@ class MutterIdle(IdleBackend):
         self._timeout_ms = 0
         self._idle_id = None
         self._active_id = None
+        self._idle_sent = False          # `idle` emitted, no `active` since
+        self._inhibited = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._check_idletime)
+        if self.available:
+            self._bus.connect(self.SM_SERVICE, self.SM_PATH, self.PROPS_IFACE,
+                              "PropertiesChanged", self._on_session_changed)
+            self._update_inhibited()
 
     def _call_id(self, method, *args):
         reply = self._iface.call(method, *args)
@@ -65,25 +93,73 @@ class MutterIdle(IdleBackend):
         if not self.available or ms == self._timeout_ms:
             return
         self._timeout_ms = ms
+        self._idle_sent = False
         self._remove(self._idle_id)
         self._idle_id = None
         if ms > 0:
             self._idle_id = self._call_id(
                 "AddIdleWatch", QDBusArgument(ms, QMetaType.Type.ULongLong.value))
+        self._check_idletime()
 
     def watch_active(self):
         if self.available and self._active_id is None:
             self._active_id = self._call_id("AddUserActiveWatch")
+
+    def _emit_idle(self):
+        # Mutter fires a paused watch late when the inhibitor goes away; the
+        # fallback may already have reported that idle period.
+        if not self._idle_sent:
+            self._idle_sent = True
+            self.idle.emit()
 
     @pyqtSlot(QDBusMessage)
     def _on_fired(self, msg):
         args = msg.arguments()
         watch_id = int(args[0]) if args else None
         if watch_id is not None and watch_id == self._idle_id:
-            self.idle.emit()
+            self._emit_idle()
         elif watch_id is not None and watch_id == self._active_id:
             self._active_id = None       # user-active watches are one-shot
+            self._idle_sent = False
             self.active.emit()
+            self._check_idletime()
+
+    # -- idle inhibitors (gnome-session InhibitedActions) --
+    def _inhibited_actions(self):
+        msg = QDBusMessage.createMethodCall(self.SM_SERVICE, self.SM_PATH, self.PROPS_IFACE, "Get")
+        msg.setArguments([self.SM_IFACE, "InhibitedActions"])
+        reply = self._bus.call(msg)
+        if reply.type() != QDBusMessage.MessageType.ReplyMessage or not reply.arguments():
+            return 0
+        try:
+            return int(reply.arguments()[0])
+        except (TypeError, ValueError):
+            return 0
+
+    @pyqtSlot(QDBusMessage)
+    def _on_session_changed(self, msg):
+        args = msg.arguments()
+        if args and args[0] == self.SM_IFACE:
+            self._update_inhibited()
+
+    def _update_inhibited(self):
+        inhibited = bool(self._inhibited_actions() & self.INHIBIT_IDLE)
+        if inhibited != self._inhibited:
+            self._inhibited = inhibited
+            self._check_idletime()
+
+    def _check_idletime(self):
+        """While inhibited: emit `idle` from GetIdletime, else sleep until it could."""
+        self._timer.stop()
+        if not self._inhibited or self._timeout_ms <= 0 or self._idle_sent:
+            return
+        idle = self._call_id("GetIdletime")
+        if idle is None:
+            return
+        if idle >= self._timeout_ms:
+            self._emit_idle()
+        else:
+            self._timer.start(self._timeout_ms - idle + 50)
 
 
 class WaylandIdle(IdleBackend):
